@@ -214,19 +214,19 @@ func (fc *FastCheck) Replace(str string, char rune, skip func(rune) bool) string
 func (fc *FastCheck) find(runes []rune, skip func(rune) bool, handle func(idxs []int) bool) {
 	var index int
 	var length = len(runes)
-	var lastIndex = length - 1
 	var wordsIndex = make([]int, 0, length)
 	fc.RLock()
 	defer fc.RUnlock()
 	for index < length {
 		var first *Letter
-		for index < lastIndex {
+		for index < length {
 			if skip != nil && skip(runes[index]) {
 				index++
 				continue
 			}
-			first = fc.letter(runes[index])
-			if first.IsFirst() {
+			letter := fc.letter(runes[index])
+			if letter.IsFirst() {
+				first = letter
 				break
 			}
 			index++

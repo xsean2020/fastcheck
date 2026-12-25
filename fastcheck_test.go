@@ -163,3 +163,37 @@ Our list has been tested by thousands of our visitors! All have confirmed that o
 	t.Logf("Find : %v", fc.Find(text, nil))
 
 }
+
+func TestSingleCharWordAtLastIndex(t *testing.T) {
+	c := NewFastCheck(true)
+	for _, w := range []string{"操", "啦萨", "啦沙", "啦撒"} {
+		c.AddWord(w)
+	}
+	skip := func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) }
+	cases := []struct {
+		text string
+		want string
+	}{
+		{"操", "操"},
+		{"啦啦操", "操"},
+		{"啦啦操的队伍", "操"},
+		{"啦操", "操"},
+		{"啦 啦 操", "操"},
+		{"啦萨", "啦萨"},
+	}
+	for _, tc := range cases {
+		got, ok := c.HasWord(tc.text, skip)
+		if !ok || got != tc.want {
+			t.Errorf("HasWord(%q) = (%q, %v), want (%q, true)", tc.text, got, ok, tc.want)
+		}
+		if got, ok := c.HasWord(tc.text, nil); !ok || got != tc.want {
+			t.Errorf("HasWord(%q, nil) = (%q, %v), want (%q, true)", tc.text, got, ok, tc.want)
+		}
+	}
+	if got := c.Replace("啦啦操", '*', skip); got != "啦啦*" {
+		t.Errorf("Replace(%q) = %q, want %q", "啦啦操", got, "啦啦*")
+	}
+	if got := c.Find("啦啦操", skip); len(got) != 1 || got[0] != "操" {
+		t.Errorf("Find(%q) = %v, want [操]", "啦啦操", got)
+	}
+}
