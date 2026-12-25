@@ -3,6 +3,7 @@ package fastcheck
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -81,12 +82,35 @@ func (l *Letter) CheckLen(len int) bool {
 	return (l.Length & uint8(1<<len)) > 0
 }
 
+// acNode Aho-Corasick 自动机节点。
+// children 使用紧凑 CSR 布局：节点 i 的子节点位于 [firstChild, firstChild+childCount)，
+// edgeLabels/edgeNodes 按 label 升序排列，可通过二分查找定位。
+type acNode struct {
+	firstChild int
+	childCount int
+	fail       int
+	dictLink   int
+	word       int // words 下标；非终止节点为 -1
+}
+
+const bmpRuneLimit = 1 << 16
+
 type FastCheck struct {
 	hashSet    map[string]struct{}
 	whitelist  map[string]struct{}
-	letters    []Letter
-	indices    map[rune]int
 	ignoreCase bool
+
+	// 以下字段由 buildLocked 在写锁下重建，查询在读锁下使用。
+	words      []string
+	wordLens   []int
+	nodes      []acNode
+	edgeLabels []rune
+	edgeNodes  []int
+	// firstBits/firstUpper 是词首首字符集合，用于扫描前快速过滤无脏词文本。
+	firstBits    []uint64
+	firstUpper   map[rune]struct{}
+	rootChildren map[rune]int
+	built        bool
 	sync.RWMutex
 }
 
@@ -94,7 +118,6 @@ func NewFastCheck(ignoreCase bool) *FastCheck {
 	return &FastCheck{
 		hashSet:    make(map[string]struct{}),
 		ignoreCase: ignoreCase,
-		indices:    make(map[rune]int),
 		whitelist:  make(map[string]struct{}),
 	}
 }
@@ -112,64 +135,34 @@ func (fc *FastCheck) AddWhitelist(words ...string) {
 		if fc.ignoreCase {
 			word = strings.ToUpper(word)
 		}
+		word = string([]rune(word))
 		fc.whitelist[word] = struct{}{}
 	}
-}
-
-func (fc *FastCheck) mustLetter(r rune) *Letter {
-	idx, ok := fc.indices[r]
-	if !ok {
-		idx = len(fc.letters)
-		fc.indices[r] = idx
-		fc.letters = append(fc.letters, Letter{Min: math.MaxUint8})
-	}
-	return &fc.letters[idx]
-}
-
-func (fc *FastCheck) letter(r rune) *Letter {
-	idx, ok := fc.indices[r]
-	if ok {
-		return &fc.letters[idx]
-	}
-	return nil
 }
 
 func (fc *FastCheck) AddWord(text string) bool {
 	if fc == nil || len(text) == 0 {
 		return false
 	}
-	var runes []rune
 	if fc.ignoreCase {
 		text = strings.ToUpper(text)
 	}
-
 	if utf8.RuneCountInString(text) > MaxTextLen {
 		panic("text too long")
 	}
+	// 规范化非法 UTF-8，保证 hashSet key 与 rune 序列一致。
+	text = string([]rune(text))
 
 	fc.Lock()
 	defer fc.Unlock()
 	if fc.hashSet == nil {
 		fc.hashSet = make(map[string]struct{})
 	}
-	if fc.indices == nil {
-		fc.indices = make(map[rune]int)
-	}
 	if _, ok := fc.hashSet[text]; ok {
 		return false
 	}
-
-	runes = []rune(text)
-	size := uint16(len(runes))
-	fc.mustLetter(runes[size-1]).IsEnd = 1
-	start := fc.mustLetter(runes[0])
-	start.SetMax(size)
-	start.SetMin(uint8(size))
-	start.SetLen(int(size))
-	for i, r := range runes {
-		fc.mustLetter(r).SetPos(i)
-	}
 	fc.hashSet[text] = struct{}{}
+	fc.built = false
 	return true
 }
 
@@ -178,34 +171,333 @@ func (fc *FastCheck) inWhitelist(word string) bool {
 	return ok
 }
 
+type wordEntry struct {
+	text  string
+	runes []rune
+}
+
+func lessRunes(a, b []rune) bool {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return len(a) < len(b)
+}
+
+func commonPrefixRunes(a, b []rune) int {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func childOf(nodes []acNode, edgeLabels []rune, edgeNodes []int, node int, r rune) int {
+	n := &nodes[node]
+	lo, hi := n.firstChild, n.firstChild+n.childCount
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		label := edgeLabels[mid]
+		if label < r {
+			lo = mid + 1
+		} else if label > r {
+			hi = mid
+		} else {
+			return edgeNodes[mid]
+		}
+	}
+	return -1
+}
+
+func (fc *FastCheck) child(node int, r rune) int {
+	if node == 0 {
+		if next, ok := fc.rootChildren[r]; ok {
+			return next
+		}
+		return -1
+	}
+	return childOf(fc.nodes, fc.edgeLabels, fc.edgeNodes, node, r)
+}
+
+func (fc *FastCheck) isFirstRune(r rune) bool {
+	if r >= 0 && r < bmpRuneLimit {
+		return fc.firstBits[r>>6]&(uint64(1)<<(uint(r)&63)) != 0
+	}
+	if fc.firstUpper == nil {
+		return false
+	}
+	_, ok := fc.firstUpper[r]
+	return ok
+}
+
+func (fc *FastCheck) buildLocked() {
+	entries := make([]wordEntry, 0, len(fc.hashSet))
+	for word := range fc.hashSet {
+		entries = append(entries, wordEntry{text: word, runes: []rune(word)})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return lessRunes(entries[i].runes, entries[j].runes)
+	})
+
+	parent := []int{0}
+	labels := []rune{0}
+	nodeWords := []int{-1}
+	childCounts := []int{0}
+	path := []int{0}
+	var prev []rune
+	for wi, e := range entries {
+		lcp := commonPrefixRunes(prev, e.runes)
+		path = path[:lcp+1]
+		for k := lcp; k < len(e.runes); k++ {
+			parentNode := path[k]
+			id := len(parent)
+			parent = append(parent, parentNode)
+			labels = append(labels, e.runes[k])
+			nodeWords = append(nodeWords, -1)
+			childCounts = append(childCounts, 0)
+			childCounts[parentNode]++
+			path = append(path, id)
+		}
+		nodeWords[path[len(e.runes)]] = wi
+		prev = e.runes
+	}
+
+	nodeTotal := len(parent)
+	nodes := make([]acNode, nodeTotal)
+	slot := make([]int, nodeTotal)
+	edgeTotal := 0
+	for i := 0; i < nodeTotal; i++ {
+		nodes[i].firstChild = edgeTotal
+		nodes[i].childCount = childCounts[i]
+		nodes[i].word = nodeWords[i]
+		slot[i] = edgeTotal
+		edgeTotal += childCounts[i]
+	}
+	// 节点按排序后的词表 DFS 顺序创建，同一父节点下子节点 label 天然升序。
+	edgeNodes := make([]int, edgeTotal)
+	edgeLabels := make([]rune, edgeTotal)
+	for child := 1; child < nodeTotal; child++ {
+		p := parent[child]
+		idx := slot[p]
+		edgeNodes[idx] = child
+		edgeLabels[idx] = labels[child]
+		slot[p] = idx + 1
+	}
+
+	queue := make([]int, 0, nodeTotal)
+	rootFirst, rootCount := nodes[0].firstChild, nodes[0].childCount
+	for idx := rootFirst; idx < rootFirst+rootCount; idx++ {
+		c := edgeNodes[idx]
+		nodes[c].fail = 0
+		nodes[c].dictLink = 0
+		queue = append(queue, c)
+	}
+	for head := 0; head < len(queue); head++ {
+		v := queue[head]
+		first, count := nodes[v].firstChild, nodes[v].childCount
+		for idx := first; idx < first+count; idx++ {
+			c := edgeNodes[idx]
+			r := edgeLabels[idx]
+			f := nodes[v].fail
+			next := -1
+			for f != 0 {
+				if n := childOf(nodes, edgeLabels, edgeNodes, f, r); n >= 0 {
+					next = n
+					break
+				}
+				f = nodes[f].fail
+			}
+			if next < 0 {
+				if n := childOf(nodes, edgeLabels, edgeNodes, 0, r); n >= 0 && n != c {
+					next = n
+				}
+			}
+			if next < 0 {
+				next = 0
+			}
+			nodes[c].fail = next
+			if nodes[next].word >= 0 {
+				nodes[c].dictLink = next
+			} else {
+				nodes[c].dictLink = nodes[next].dictLink
+			}
+			queue = append(queue, c)
+		}
+	}
+
+	words := make([]string, len(entries))
+	wordLens := make([]int, len(entries))
+	for i, e := range entries {
+		words[i] = e.text
+		wordLens[i] = len(e.runes)
+	}
+
+	firstBits := make([]uint64, bmpRuneLimit/64)
+	var firstUpper map[rune]struct{}
+	rootChildren := make(map[rune]int, rootCount)
+	for idx := rootFirst; idx < rootFirst+rootCount; idx++ {
+		r := edgeLabels[idx]
+		rootChildren[r] = edgeNodes[idx]
+		if r >= 0 && r < bmpRuneLimit {
+			firstBits[r>>6] |= uint64(1) << (uint(r) & 63)
+		} else {
+			if firstUpper == nil {
+				firstUpper = make(map[rune]struct{})
+			}
+			firstUpper[r] = struct{}{}
+		}
+	}
+
+	fc.words = words
+	fc.wordLens = wordLens
+	fc.nodes = nodes
+	fc.edgeLabels = edgeLabels
+	fc.edgeNodes = edgeNodes
+	fc.firstBits = firstBits
+	fc.firstUpper = firstUpper
+	fc.rootChildren = rootChildren
+	fc.built = true
+}
+
+func (fc *FastCheck) ensureBuilt() {
+	for {
+		fc.RLock()
+		built := fc.built
+		fc.RUnlock()
+		if built {
+			return
+		}
+		fc.Lock()
+		if !fc.built {
+			fc.buildLocked()
+		}
+		fc.Unlock()
+	}
+}
+
+// scanLocked 调用方必须持有读锁且 fc.built 为 true。
+// onMatch 返回 true 时提前结束扫描；参数为规范化下标到原始 rune 下标映射（needOrigIdx=false 时为 nil）、匹配起止下标及词下标。
+func (fc *FastCheck) scanLocked(runes []rune, skip func(rune) bool, needOrigIdx bool, onMatch func(origIdx []int, start, end, word int) bool) bool {
+	// 快速过滤：找到第一个可能作为词首的 rune 前，无需构建规范化序列。
+	startPos := -1
+	for i, r := range runes {
+		if skip != nil && skip(r) {
+			continue
+		}
+		if fc.isFirstRune(r) {
+			startPos = i
+			break
+		}
+	}
+	if startPos < 0 {
+		return false
+	}
+
+	var origIdx []int
+	if needOrigIdx {
+		origIdx = make([]int, 0, len(runes)-startPos)
+	}
+	state := 0
+	normPos := -1
+	for i := startPos; i < len(runes); i++ {
+		r := runes[i]
+		if i != startPos && skip != nil && skip(r) {
+			continue
+		}
+		normPos++
+		if needOrigIdx {
+			origIdx = append(origIdx, i)
+		}
+		for state != 0 {
+			if next := fc.child(state, r); next >= 0 {
+				state = next
+				break
+			}
+			state = fc.nodes[state].fail
+		}
+		if state == 0 {
+			if next := fc.child(0, r); next >= 0 {
+				state = next
+			}
+		}
+		if state == 0 {
+			continue
+		}
+		for n := state; n != 0; n = fc.nodes[n].dictLink {
+			w := fc.nodes[n].word
+			if w < 0 {
+				continue
+			}
+			if fc.inWhitelist(fc.words[w]) {
+				continue
+			}
+			start := normPos - fc.wordLens[w] + 1
+			if start < 0 {
+				continue
+			}
+			if onMatch(origIdx, start, normPos, w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Find all dirty words in the sentence
-func (fc *FastCheck) Find(str string, skip func(r rune) bool) []string {
+func (fc *FastCheck) Find(str string, skip func(rune) bool) []string {
 	if fc == nil {
 		return nil
 	}
-	var original = []rune(str)
+	orig := []rune(str)
+	var upper []rune
 	if fc.ignoreCase {
-		str = strings.ToUpper(str)
+		upper = []rune(strings.ToUpper(str))
+	} else {
+		upper = orig
 	}
-	var all [][]int
-	var runes = []rune(str)
-	fc.find(runes, skip, func(idxs []int) bool {
-		var cp = make([]int, len(idxs))
-		copy(cp, idxs)
-		all = append(all, cp)
-		return false
-	})
+	if len(upper) != len(orig) {
+		orig = append([]rune(nil), upper...)
+	}
 
-	if len(all) == 0 {
+	type found struct {
+		start  int
+		length int
+		text   string
+	}
+	var matches []found
+	for {
+		fc.ensureBuilt()
+		fc.RLock()
+		if !fc.built {
+			fc.RUnlock()
+			continue
+		}
+		fc.scanLocked(upper, skip, true, func(origIdx []int, start, end, _ int) bool {
+			var b strings.Builder
+			for k := start; k <= end; k++ {
+				b.WriteRune(orig[origIdx[k]])
+			}
+			matches = append(matches, found{start: start, length: end - start + 1, text: b.String()})
+			return false
+		})
+		fc.RUnlock()
+		break
+	}
+	if len(matches) == 0 {
 		return nil
 	}
-	var ret = make([]string, len(all))
-	for i, words := range all {
-		var b strings.Builder
-		for i := range words {
-			b.WriteRune(original[words[i]])
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].start != matches[j].start {
+			return matches[i].start < matches[j].start
 		}
-		ret[i] = b.String()
+		return matches[i].length < matches[j].length
+	})
+	ret := make([]string, len(matches))
+	for i := range matches {
+		ret[i] = matches[i].text
 	}
 	return ret
 }
@@ -215,105 +507,33 @@ func (fc *FastCheck) Replace(str string, char rune, skip func(rune) bool) string
 	if fc == nil {
 		return str
 	}
-	var original = []rune(str) // Original characters
+	orig := []rune(str)
+	var upper []rune
 	if fc.ignoreCase {
-		str = strings.ToUpper(str)
+		upper = []rune(strings.ToUpper(str))
+	} else {
+		upper = orig
 	}
-	var runes = []rune(str)
-	fc.find(runes, skip, func(idxs []int) bool {
-		for i := range idxs {
-			original[idxs[i]] = char
-		}
-		return false
-	})
-	return string(original)
-}
-
-func (fc *FastCheck) find(runes []rune, skip func(rune) bool, handle func(idxs []int) bool) {
-	var index int
-	var length = len(runes)
-	var wordsIndex = make([]int, 0, length)
-	fc.RLock()
-	defer fc.RUnlock()
-	for index < length {
-		var first *Letter
-		for index < length {
-			if skip != nil && skip(runes[index]) {
-				index++
-				continue
-			}
-			letter := fc.letter(runes[index])
-			if letter.IsFirst() {
-				first = letter
-				break
-			}
-			index++
-		}
-
-		if first == nil {
-			break
-		}
-
-		var begin = runes[index]
-		wordsIndex = wordsIndex[:0]
-		wordsIndex = append(wordsIndex, index)
-		if first.Min == 1 {
-			if !fc.inWhitelist(string(begin)) {
-				if handle(wordsIndex) {
-					return
-				}
-			}
-		}
-
-		var ignoreCount int // Number of ignored characters
-		var minLen = int(first.Min)
-		var firstMax = int(first.Max)
-		// 默认情况 跳过整个单词
-		var counter = min(length-index, firstMax)
-		for j := 1; j <= min(length-index-1, firstMax+ignoreCount); j++ {
-			var current = runes[index+j]
-			if skip != nil && skip(current) {
-				ignoreCount++
-				continue
-			}
-
-			letter := fc.letter(current)
-			if letter == nil {
-				counter = min(counter, j)
-				break
-			}
-
-			if letter.IsFirst() {
-				counter = min(counter, j)
-			}
-
-			if !letter.CheckPos(int(j - ignoreCount)) {
-				counter = min(counter, j)
-				break
-			}
-
-			// 匹配最长字串
-			wordsIndex = append(wordsIndex, j+index)
-			if j+1-ignoreCount >= minLen {
-				if first.CheckLen(int(j+1-ignoreCount)) && letter.IsEnd == 1 {
-					var b strings.Builder
-					for _, i := range wordsIndex {
-						b.WriteRune(runes[i])
-					}
-					target := b.String()
-					if _, ok := fc.hashSet[target]; ok {
-						// 来一次递归查找
-						if !fc.inWhitelist(target) {
-							if handle(wordsIndex) {
-								return
-							}
-						}
-					}
-				}
-			}
-		}
-		index += counter
+	if len(upper) != len(orig) {
+		orig = append([]rune(nil), upper...)
 	}
+	for {
+		fc.ensureBuilt()
+		fc.RLock()
+		if !fc.built {
+			fc.RUnlock()
+			continue
+		}
+		fc.scanLocked(upper, skip, true, func(origIdx []int, start, end, _ int) bool {
+			for k := start; k <= end; k++ {
+				orig[origIdx[k]] = char
+			}
+			return false
+		})
+		fc.RUnlock()
+		break
+	}
+	return string(orig)
 }
 
 // Check if the sentence contains dirty words
@@ -324,19 +544,29 @@ func (fc *FastCheck) HasWord(str string, skip func(rune) bool) (string, bool) {
 	if fc.ignoreCase {
 		str = strings.ToUpper(str)
 	}
-	var runes = []rune(str)
-	var words []int
-	fc.find(runes, skip, func(idxs []int) bool {
-		words = idxs
-		return true
-	})
+	runes := []rune(str)
 
-	if len(words) == 0 {
+	bestStart, bestLen := -1, 0
+	bestWord := ""
+	for {
+		fc.ensureBuilt()
+		fc.RLock()
+		if !fc.built {
+			fc.RUnlock()
+			continue
+		}
+		fc.scanLocked(runes, skip, false, func(_ []int, start, end, word int) bool {
+			length := end - start + 1
+			if bestStart < 0 || start < bestStart || (start == bestStart && length < bestLen) {
+				bestStart, bestLen, bestWord = start, length, fc.words[word]
+			}
+			return false
+		})
+		fc.RUnlock()
+		break
+	}
+	if bestStart < 0 {
 		return "", false
 	}
-	var b strings.Builder
-	for i := range words {
-		b.WriteRune(runes[words[i]])
-	}
-	return b.String(), true
+	return bestWord, true
 }

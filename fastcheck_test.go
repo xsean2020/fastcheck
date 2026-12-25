@@ -30,20 +30,7 @@ func init() {
 		fc.AddWhitelist(fmt.Sprint(i))
 	}
 
-	var min uint8 = 255
-	var max uint16 = 0
-	for _, v := range fc.letters {
-
-		if min > v.Min {
-			min = v.Min
-		}
-
-		if v.Max > max {
-			max = v.Max
-		}
-
-	}
-	fmt.Println(min, max)
+	fmt.Println("loaded words:", len(fc.hashSet))
 }
 
 func BenchmarkFastCheckPlus_Replace(b *testing.B) {
