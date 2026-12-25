@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -99,8 +100,14 @@ func NewFastCheck(ignoreCase bool) *FastCheck {
 }
 
 func (fc *FastCheck) AddWhitelist(words ...string) {
+	if fc == nil {
+		return
+	}
 	fc.Lock()
 	defer fc.Unlock()
+	if fc.whitelist == nil {
+		fc.whitelist = make(map[string]struct{})
+	}
 	for _, word := range words {
 		if fc.ignoreCase {
 			word = strings.ToUpper(word)
@@ -128,7 +135,7 @@ func (fc *FastCheck) letter(r rune) *Letter {
 }
 
 func (fc *FastCheck) AddWord(text string) bool {
-	if len(text) == 0 {
+	if fc == nil || len(text) == 0 {
 		return false
 	}
 	var runes []rune
@@ -136,13 +143,18 @@ func (fc *FastCheck) AddWord(text string) bool {
 		text = strings.ToUpper(text)
 	}
 
-	if len(text) > MaxTextLen {
+	if utf8.RuneCountInString(text) > MaxTextLen {
 		panic("text too long")
 	}
 
 	fc.Lock()
 	defer fc.Unlock()
-
+	if fc.hashSet == nil {
+		fc.hashSet = make(map[string]struct{})
+	}
+	if fc.indices == nil {
+		fc.indices = make(map[rune]int)
+	}
 	if _, ok := fc.hashSet[text]; ok {
 		return false
 	}
@@ -168,6 +180,9 @@ func (fc *FastCheck) inWhitelist(word string) bool {
 
 // Find all dirty words in the sentence
 func (fc *FastCheck) Find(str string, skip func(r rune) bool) []string {
+	if fc == nil {
+		return nil
+	}
 	var original = []rune(str)
 	if fc.ignoreCase {
 		str = strings.ToUpper(str)
@@ -197,6 +212,9 @@ func (fc *FastCheck) Find(str string, skip func(r rune) bool) []string {
 
 // Replace the dirty words in the sentence with a specified character.
 func (fc *FastCheck) Replace(str string, char rune, skip func(rune) bool) string {
+	if fc == nil {
+		return str
+	}
 	var original = []rune(str) // Original characters
 	if fc.ignoreCase {
 		str = strings.ToUpper(str)
@@ -300,6 +318,9 @@ func (fc *FastCheck) find(runes []rune, skip func(rune) bool, handle func(idxs [
 
 // Check if the sentence contains dirty words
 func (fc *FastCheck) HasWord(str string, skip func(rune) bool) (string, bool) {
+	if fc == nil {
+		return "", false
+	}
 	if fc.ignoreCase {
 		str = strings.ToUpper(str)
 	}
