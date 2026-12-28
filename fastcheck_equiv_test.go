@@ -4,6 +4,7 @@ import (
 	"math/rand"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"unicode"
 )
@@ -193,5 +194,54 @@ func TestACIncrementalUpdatesAfterBuild(t *testing.T) {
 	}
 	if hit, ok := c.HasWord("xyz", nil); !ok || hit != "XYZ" {
 		t.Fatalf("other word should still match: (%q,%v)", hit, ok)
+	}
+}
+
+// 并发查询 + 缓冲区池复用后，结果必须互相隔离，不能出现共享底层数组污染。
+func TestConcurrentQueriesAndBufferIsolation(t *testing.T) {
+	c := NewFastCheck(true)
+	for _, w := range []string{"ab", "abc", "操", "😀"} {
+		c.AddWord(w)
+	}
+	text := "xx abc 操 😀 ab yy"
+	wantRep := c.Replace(text, '*', nil)
+	wantFind := c.Find(text, nil)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				if _, ok := c.HasWord(text, nil); !ok {
+					t.Errorf("HasWord missed")
+					return
+				}
+				if got := c.Replace(text, '*', nil); got != wantRep {
+					t.Errorf("Replace=%q want %q", got, wantRep)
+					return
+				}
+				got := c.Find(text, nil)
+				if len(got) != len(wantFind) {
+					t.Errorf("Find len=%d want %d", len(got), len(wantFind))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// 超过 Pool 容量上限的超长文本走非池化路径，结果正确且不 panic。
+func TestLongInputBypassPool(t *testing.T) {
+	c := NewFastCheck(true)
+	c.AddWord("操")
+	text := strings.Repeat("正", maxPooledBufCap+100) + "操"
+	hit, ok := c.HasWord(text, nil)
+	if !ok || hit != "操" {
+		t.Fatalf("HasWord long input = (%q,%v)", hit, ok)
+	}
+	rep := c.Replace(text, '*', nil)
+	if !strings.HasSuffix(rep, "*") || strings.Count(rep, "*") != 1 {
+		t.Fatalf("Replace long input unexpected suffix/count")
 	}
 }
